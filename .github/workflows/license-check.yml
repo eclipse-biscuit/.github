@@ -1,0 +1,266 @@
+# Checks that the licenses of all dependencies are vetted with the Eclipse Dash license tool.
+# Committers can request IP reviews for unvetted dependencies by commenting `/request-license-review` on a PR.
+#
+# Adapted from https://github.com/eclipse-dash/dash-licenses/blob/master/.github/workflows/mavenLicenseCheck.yml
+
+name: License vetting status check
+
+on:
+  workflow_call:
+    inputs:
+      project-id:
+        description: 'The Eclipse project id used when license vetting is requested'
+        type: string
+        required: false
+        default: 'technology.biscuit'
+      setup-script:
+        description: 'Bash script run before listing dependencies, to install toolchains or generate lockfiles'
+        type: string
+        required: false
+        default: ''
+      dependencies-command:
+        description: 'Bash script printing one ClearlyDefined id per line (e.g. crate/cratesio/-/serde/1.0.0)'
+        type: string
+        required: false
+        default: ''
+      dependencies-files:
+        description: 'Whitespace-separated files parsed directly by the Dash license tool (e.g. package-lock.json)'
+        type: string
+        required: false
+        default: ''
+      working-directory:
+        description: 'The directory in which the setup script and the dependencies command run, and dependencies files are looked up'
+        type: string
+        required: false
+        default: '.'
+      continue-on-error:
+        description: 'Do not fail the calling workflow when some licenses are not vetted'
+        type: boolean
+        required: false
+        default: false
+      java-version:
+        description: 'The version of Java used to run the Dash license tool'
+        type: string
+        required: false
+        default: '21'
+      dash-version:
+        description: 'The version of the Dash license tool'
+        type: string
+        required: false
+        default: '1.1.0'
+      dash-sha256:
+        description: 'The SHA-256 of the Dash license tool jar'
+        type: string
+        required: false
+        default: 'ba4e84e1981f0e51f92a42ec8fc8b9668dabb08d1279afde46b8414e11752b06'
+    secrets:
+      gitlab-api-token:
+        description: 'A gitlab.eclipse.org token (scope: api) of a committer. Only required if license vetting is requested'
+        required: false
+
+jobs:
+  authorize:
+    if: github.event_name != 'issue_comment' || ( github.event.issue.pull_request && github.event.comment.body == '/request-license-review' )
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    outputs:
+      request-review: ${{ steps.request.outputs.request-review }}
+    steps:
+      - name: Check if a review is requested
+        id: request
+        env:
+          IS_DEPENDABOT_PR: >-
+            ${{ github.event_name == 'pull_request'
+              && contains(fromJSON('["opened", "synchronize", "reopened"]'), github.event.action)
+              && github.actor == 'dependabot[bot]' && github.actor_id == '49699333' }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == issue_comment || "$IS_DEPENDABOT_PR" == true ]]; then
+            echo "request-review=1" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check that the review is requested by a committer
+        if: github.event_name == 'issue_comment'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const payload = await github.rest.repos.getCollaboratorPermissionLevel({
+              ...context.repo, username: context.actor
+            });
+            const userPermission = payload?.data?.permission;
+            let reaction = 'rocket'
+            if (!(userPermission == 'write' || userPermission == 'admin')) {
+              core.setFailed("Only committers are permitted to request license vetting and " + context.actor + " isn't one.")
+              reaction = '-1'
+            }
+            await github.rest.reactions.createForIssueComment({
+              ...context.repo, comment_id: context.payload?.comment?.id, content: reaction
+            });
+
+  # Runs the PR code, so it gets neither the GitLab token nor write permissions
+  dependencies:
+    needs: authorize
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      # Comments are processed in the context of the default branch: check out the PR instead, unless it is closed
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.issue.pull_request && github.event.issue.state == 'open' && format('refs/pull/{0}/merge', github.event.issue.number) || '' }}
+          persist-credentials: false
+      - name: Prepare for license check
+        if: inputs.setup-script != ''
+        env:
+          SETUP_SCRIPT: ${{ inputs.setup-script }}
+        run: bash -eo pipefail -c "$SETUP_SCRIPT"
+      - name: List dependencies
+        env:
+          DEPENDENCIES_COMMAND: ${{ inputs.dependencies-command }}
+          DEPENDENCIES_FILES: ${{ inputs.dependencies-files }}
+        run: |
+          out="$RUNNER_TEMP/dash-input"
+          mkdir -p "$out/files"
+          if [[ -n "$DEPENDENCIES_COMMAND" ]]; then
+            bash -eo pipefail -c "$DEPENDENCIES_COMMAND" > "$out/dependencies.txt"
+          fi
+          read -ra files <<< "$DEPENDENCIES_FILES"
+          if (( ${#files[@]} )); then
+            cp --parents -- "${files[@]}" "$out/files/"
+          fi
+          if [[ ! -s "$out/dependencies.txt" && ${#files[@]} == 0 ]]; then
+            echo "::error::No dependencies were listed"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dash-input
+          path: ${{ runner.temp }}/dash-input
+          if-no-files-found: error
+          retention-days: 1
+
+  check-licenses:
+    needs: [authorize, dependencies]
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ inputs.continue-on-error }}
+    permissions:
+      pull-requests: write
+    env:
+      DASH_JAR: dash-licenses.jar
+      DASH_DIR: dash
+      REQUEST_REVIEW: ${{ needs.authorize.outputs.request-review }}
+    steps:
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+      - name: Cache the Eclipse Dash license tool
+        id: dash-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.DASH_JAR }}
+          key: dash-licenses-${{ inputs.dash-version }}
+      - name: Download the Eclipse Dash license tool
+        if: steps.dash-cache.outputs.cache-hit != 'true'
+        env:
+          DASH_VERSION: ${{ inputs.dash-version }}
+        run: |
+          curl -fsSL -o "$DASH_JAR" \
+            "https://clementd-files.cellar-c2.services.clever-cloud.com/org.eclipse.dash.licenses-$DASH_VERSION.jar"
+      - name: Verify the Eclipse Dash license tool
+        env:
+          DASH_SHA256: ${{ inputs.dash-sha256 }}
+        run: echo "$DASH_SHA256  $DASH_JAR" | sha256sum -c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dash-input
+          path: dash-input
+      - name: Check license vetting status (and ask for review if requested)
+        id: check
+        # the tool exits with the number of dependencies that are not approved
+        shell: bash {0}
+        env:
+          GITLAB_API_TOKEN: ${{ secrets.gitlab-api-token }}
+          PROJECT_ID: ${{ inputs.project-id }}
+        run: |
+          mkdir -p "$DASH_DIR"
+          inputs=()
+          [[ -s dash-input/dependencies.txt ]] && inputs+=(dash-input/dependencies.txt)
+          while IFS= read -r -d '' f; do inputs+=("$f"); done \
+            < <(find dash-input/files -type f -print0)
+          args=(-summary "$DASH_DIR/summary" -project "$PROJECT_ID")
+          if [[ -n "$REQUEST_REVIEW" ]]; then
+            args+=(-review -token "$GITLAB_API_TOKEN" -repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY")
+          fi
+          java -jar "$DASH_JAR" "${args[@]}" "${inputs[@]}" 2>&1 | tee "$DASH_DIR/output"
+          if [[ ${PIPESTATUS[0]} == 0 ]]; then
+            echo "licenses-vetted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "licenses-vetted=false" >> "$GITHUB_OUTPUT"
+          fi
+          sed -nE 's/.*A review request (was created|already exists) ([^ ]+).*/\2 (\1)/p' "$DASH_DIR/output" \
+            | sed -e 's/(was created)$/(created)/' -e 's/(already exists)$/(already requested)/' \
+            > "$DASH_DIR/review-summary"
+          exit 0
+      - name: Process license check results
+        if: env.REQUEST_REVIEW
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          LICENSES_VETTED: ${{ steps.check.outputs.licenses-vetted }}
+        with:
+          script: |
+            const fs = require('fs')
+
+            const licensesVetted = process.env.LICENSES_VETTED == 'true'
+            let commentBody = ''
+            // no comment in the payload means the review was requested automatically, e.g. for dependabot PRs
+            if (context.payload.comment) {
+              commentBody += '> ' + context.payload.comment.body + '\n\n'
+            } else if (licensesVetted) {
+              core.info('License review request made automatically but all licenses are already vetted.')
+              return
+            } else {
+              core.setFailed("Some dependencies must be vetted and their review was requested. Rerun this check once these reviews succeeded.")
+            }
+
+            if (licensesVetted) {
+              commentBody += ':heavy_check_mark: All licenses already successfully vetted.\n'
+            } else {
+              const reviewSummaryFile = process.env.DASH_DIR + '/review-summary'
+              const content = fs.existsSync(reviewSummaryFile)
+                ? fs.readFileSync(reviewSummaryFile, { encoding: 'utf8' }).trim()
+                : ''
+
+              if (content) {
+                commentBody += 'License review requests:\n'
+                for (const line of content.split('\n')) {
+                  commentBody += '- ' + line + '\n'
+                }
+                commentBody += '\n'
+                commentBody += 'After all reviews have concluded, re-run the license-vetting check from the Github Actions web-interface to update its status.\n'
+              } else {
+                core.setFailed("License vetting failed, but no reviews are created")
+                commentBody += ':warning: Failed to request review of not vetted licenses.\n'
+              }
+            }
+            commentBody += '\n'
+            commentBody += 'Workflow run (with attached summary files):\n'
+            commentBody += context.serverUrl + '/' + process.env.GITHUB_REPOSITORY + '/actions/runs/' + context.runId
+
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number, ...context.repo, body: commentBody
+            })
+      - name: Upload the license summary
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependencies-licenses
+          path: ${{ env.DASH_DIR }}
+      - name: Fail if some licenses are not vetted
+        if: ${{ !env.REQUEST_REVIEW && steps.check.outputs.licenses-vetted != 'true' }}
+        run: |
+          echo "::error::Some licenses are not vetted. Committers can request a review by commenting '/request-license-review'"
+          exit 1
