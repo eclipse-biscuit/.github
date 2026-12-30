@@ -189,10 +189,16 @@ jobs:
           mkdir -p "$DASH_DIR"
           inputs=()
           [[ -s dash-input/dependencies.txt ]] && inputs+=(dash-input/dependencies.txt)
-          while IFS= read -r -d '' f; do inputs+=("$f"); done \
-            < <(find dash-input/files -type f -print0)
+          # upload-artifact skips empty directories
+          if [[ -d dash-input/files ]]; then
+            while IFS= read -r -d '' f; do inputs+=("$f"); done \
+              < <(find dash-input/files -type f -print0)
+          fi
           args=(-summary "$DASH_DIR/summary" -project "$PROJECT_ID")
-          if [[ -n "$REQUEST_REVIEW" ]]; then
+          if [[ -n "$REQUEST_REVIEW" && -z "$GITLAB_API_TOKEN" ]]; then
+            echo "::error::A review was requested but the gitlab-api-token secret is not set"
+            echo "missing-token=true" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$REQUEST_REVIEW" ]]; then
             args+=(-review -token "$GITLAB_API_TOKEN" -repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY")
           fi
           java -jar "$DASH_JAR" "${args[@]}" "${inputs[@]}" 2>&1 | tee "$DASH_DIR/output"
@@ -210,6 +216,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           LICENSES_VETTED: ${{ steps.check.outputs.licenses-vetted }}
+          MISSING_TOKEN: ${{ steps.check.outputs.missing-token }}
         with:
           script: |
             const fs = require('fs')
@@ -228,6 +235,9 @@ jobs:
 
             if (licensesVetted) {
               commentBody += ':heavy_check_mark: All licenses already successfully vetted.\n'
+            } else if (process.env.MISSING_TOKEN == 'true') {
+              core.setFailed("A review was requested but the gitlab-api-token secret is not set")
+              commentBody += ':warning: Cannot request reviews: no GitLab token is available to this workflow.\n'
             } else {
               const reviewSummaryFile = process.env.DASH_DIR + '/review-summary'
               const content = fs.existsSync(reviewSummaryFile)
